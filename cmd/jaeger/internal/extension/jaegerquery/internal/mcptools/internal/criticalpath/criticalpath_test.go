@@ -350,3 +350,68 @@ func TestFindLastFinishingChildSpan_MissingChild(t *testing.T) {
 	result := findLastFinishingChildSpan(spanMap, parentSpan, nil)
 	assert.Nil(t, result)
 }
+
+// TestComputeCriticalPath_ProducerConsumer checks that, as in jaeger-ui, a CONSUMER span
+// whose parent is a PRODUCER span does not block it, so the consumer and its children are
+// not on the critical path. A CONSUMER span under a parent of another kind still blocks it.
+//
+//	api       (SERVER)   0-100µs
+//	publish   (kind)     10-40µs, child of api
+//	worker    (CONSUMER) 20-35µs, child of publish
+//	worker-db (CLIENT)   22-34µs, child of worker
+//	call-b    (CLIENT)   50-90µs, child of api
+func TestComputeCriticalPath_ProducerConsumer(t *testing.T) {
+	api, publish, worker, workerDB, callB := newSpanID(1), newSpanID(2), newSpanID(3), newSpanID(4), newSpanID(5)
+	tests := []struct {
+		name        string
+		publishKind ptrace.SpanKind
+		expected    []Section
+	}{
+		{
+			name:        "consumer of a producer does not block",
+			publishKind: ptrace.SpanKindProducer,
+			expected: []Section{
+				{SpanID: api.String(), SectionStart: 90, SectionEnd: 100},
+				{SpanID: callB.String(), SectionStart: 50, SectionEnd: 90},
+				{SpanID: api.String(), SectionStart: 40, SectionEnd: 50},
+				{SpanID: publish.String(), SectionStart: 10, SectionEnd: 40},
+				{SpanID: api.String(), SectionStart: 0, SectionEnd: 10},
+			},
+		},
+		{
+			name:        "consumer of an internal span blocks",
+			publishKind: ptrace.SpanKindInternal,
+			expected: []Section{
+				{SpanID: api.String(), SectionStart: 90, SectionEnd: 100},
+				{SpanID: callB.String(), SectionStart: 50, SectionEnd: 90},
+				{SpanID: api.String(), SectionStart: 40, SectionEnd: 50},
+				{SpanID: publish.String(), SectionStart: 35, SectionEnd: 40},
+				{SpanID: worker.String(), SectionStart: 34, SectionEnd: 35},
+				{SpanID: workerDB.String(), SectionStart: 22, SectionEnd: 34},
+				{SpanID: worker.String(), SectionStart: 20, SectionEnd: 22},
+				{SpanID: publish.String(), SectionStart: 10, SectionEnd: 20},
+				{SpanID: api.String(), SectionStart: 0, SectionEnd: 10},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			traces := ptrace.NewTraces()
+			ss := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			add := func(id, parent pcommon.SpanID, kind ptrace.SpanKind, startUs, endUs uint64) {
+				appendSpan(ss, id, parent, startUs, endUs)
+				ss.Spans().At(ss.Spans().Len() - 1).SetKind(kind)
+			}
+			var noParent pcommon.SpanID
+			add(api, noParent, ptrace.SpanKindServer, 0, 100)
+			add(publish, api, tt.publishKind, 10, 40)
+			add(worker, publish, ptrace.SpanKindConsumer, 20, 35)
+			add(workerDB, worker, ptrace.SpanKindClient, 22, 34)
+			add(callB, api, ptrace.SpanKindClient, 50, 90)
+
+			criticalPath, err := ComputeCriticalPathFromTraces(traces)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, criticalPath)
+		})
+	}
+}

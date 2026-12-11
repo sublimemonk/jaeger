@@ -33,19 +33,29 @@ func CreateCPSpan(span ptrace.Span, childSpanIDs []pcommon.SpanID) CPSpan {
 	return cpSpan
 }
 
+// isBlockingSpan reports whether a parent span waits for its child span. As in
+// jaeger-ui, the only child that does not block its parent is a CONSUMER span
+// whose parent is a PRODUCER span.
+func isBlockingSpan(childKind, parentKind ptrace.SpanKind) bool {
+	return parentKind != ptrace.SpanKindProducer || childKind != ptrace.SpanKindConsumer
+}
+
 // CreateCPSpanMap creates a map of CPSpan objects from the spans of a trace and
 // builds the parent-child relationships between them. When several spans share
 // an ID, only the first one in trace order is kept, as the clock-skew adjuster
 // does. Every span in the map is therefore the child of at most one span, so the
 // spans reachable from a root span form a tree.
+//
+// A child that does not block its parent (see isBlockingSpan) is not added to the
+// children of its parent, so neither it nor its descendants are on the critical path.
 func CreateCPSpanMap(traces ptrace.Traces) map[pcommon.SpanID]CPSpan {
 	var spans []ptrace.Span
-	seen := make(map[pcommon.SpanID]struct{})
+	kinds := make(map[pcommon.SpanID]ptrace.SpanKind)
 	for _, span := range jptrace.SpanIter(traces) {
-		if _, ok := seen[span.SpanID()]; ok {
+		if _, ok := kinds[span.SpanID()]; ok {
 			continue
 		}
-		seen[span.SpanID()] = struct{}{}
+		kinds[span.SpanID()] = span.Kind()
 		spans = append(spans, span)
 	}
 
@@ -54,6 +64,9 @@ func CreateCPSpanMap(traces ptrace.Traces) map[pcommon.SpanID]CPSpan {
 	for _, span := range spans {
 		if !span.ParentSpanID().IsEmpty() {
 			parentID := span.ParentSpanID()
+			if parentKind, ok := kinds[parentID]; ok && !isBlockingSpan(span.Kind(), parentKind) {
+				continue
+			}
 			childrenMap[parentID] = append(childrenMap[parentID], span.SpanID())
 		}
 	}
